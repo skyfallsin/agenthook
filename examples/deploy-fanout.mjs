@@ -97,11 +97,40 @@ async function shippedIn(deployed, watched, cache) {
   return result;
 }
 
+// Which deploy-result statuses are terminal for a watcher. GitHub Actions
+// `needs.deploy.result` is one of: success, failure, cancelled, skipped.
+// `skipped` means the deploy step never ran (usually tests/preflight failed and
+// gated it out); `cancelled` means the run was aborted. All four are terminal:
+// a watcher must stop waiting on any of them, not just success/failure, or a
+// skipped deploy leaves the session hung forever.
+const TERMINAL = new Set(['success', 'failure', 'cancelled', 'skipped']);
+
+// Human-readable reason a watcher can surface without re-deriving it.
+function reasonFor(status) {
+  switch (status) {
+    case 'success': return 'deploy succeeded';
+    case 'failure': return 'deploy ran and failed';
+    case 'cancelled': return 'run was cancelled before deploy';
+    case 'skipped': return 'deploy was skipped (tests or preflight did not pass, so nothing deployed)';
+    default: return `deploy reported status "${status}"`;
+  }
+}
+
 async function forward(forwardTopic, event, watched) {
+  const status = String(event.payload?.status ?? '').toLowerCase();
   const res = await fetch(`${url}/v1/webhooks/${encodeURIComponent(forwardTopic)}`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...event.payload, kind: 'deployment', watched_sha: watched, forwarded_by: 'deploy-fanout' }),
+    body: JSON.stringify({
+      ...event.payload,
+      kind: 'deployment',
+      status,
+      terminal: true,            // the watcher may stop waiting now
+      deployed: status === 'success',
+      reason: reasonFor(status), // plain-language explanation, incl. skipped/cancelled
+      watched_sha: watched,
+      forwarded_by: 'deploy-fanout',
+    }),
   }).catch((e) => ({ ok: false, status: 0, statusText: String(e) }));
   return res.ok;
 }
@@ -109,14 +138,20 @@ async function forward(forwardTopic, event, watched) {
 async function onDeploy(event) {
   const p = event.payload ?? {};
   const deployed = String(p.sha ?? '').toLowerCase();
-  const status = String(p.status ?? '');
+  const status = String(p.status ?? '').toLowerCase();
   if (!SHA_RE.test(deployed)) { console.warn(`deploy event missing a valid sha; ignoring`); return; }
+  if (!TERMINAL.has(status)) {
+    // Non-terminal (e.g. in-progress/queued): do not forward or drop any watch.
+    console.log(`deploy ${status || '(no status)'} ${deployed.slice(0, 7)}: non-terminal, keeping all watches`);
+    return;
+  }
 
   const entries = loadRegistry();
   const now = Date.now();
   const cache = new Map();
   const kept = [];
   let matched = 0;
+  let failedForward = 0;
 
   for (const e of entries) {
     const watched = String(e.sha ?? '').toLowerCase();
@@ -127,16 +162,19 @@ async function onDeploy(event) {
 
     if (await shippedIn(deployed, watched, cache)) {
       const ok = await forward(fwd, event, watched);
-      matched++;
       console.log(`${status} ${deployed.slice(0, 7)} contains ${watched.slice(0, 7)} -> ${fwd} (${ok ? 'forwarded' : 'FORWARD FAILED'})${e.note ? ` [${e.note}]` : ''}`);
-      // Forwarded a terminal status for this watch: done. Drop it.
+      // Forwarded a terminal status (success/failure/cancelled/skipped) for this
+      // watch: the watcher will stop waiting. Drop it on success; on a failed
+      // forward keep it so a retry on a later deploy event can still deliver.
+      if (ok) matched++;
+      else { failedForward++; kept.push(e); }
       continue;
     }
     kept.push(e); // not in this deploy yet; keep waiting
   }
 
   if (matched || kept.length !== entries.length) saveRegistry(kept);
-  console.log(`deploy ${status} ${deployed.slice(0, 7)} (${p.branch ?? '?'}): ${matched} forwarded, ${kept.length} still waiting`);
+  console.log(`deploy ${status} ${deployed.slice(0, 7)} (${p.branch ?? '?'}): ${matched} forwarded, ${failedForward} forward-failed (kept), ${kept.length} still waiting`);
 }
 
 console.log(`deploy-fanout: listening on ${topic} for ${repo}; registry ${REGISTRY}`);
